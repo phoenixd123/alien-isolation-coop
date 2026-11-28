@@ -43,7 +43,8 @@ void puppet_tick(int in_level, int peer_live, const float peer_cam_pos[3], void 
 static FILE *g_log, *g_csv;
 static int g_skins;              /* AIC_SKINS=1: partner body as a story character (skin.c) */
 static int g_share_alien;        /* AIC_SHARED_ALIEN=1: one alien for both (alien.c; skin.c's position snapping if that won't hook) */
-static int g_alien_full;         /* alien.c is on */
+static int g_alien_full;         /* alien.c's shared alien is on */
+static int g_npc_on;             /* alien.c's hooks are on: NPC deaths shared */
 static char g_my_skin[24] = "TAYLOR";   /* AIC_SKIN: how the partner sees you */
 static char g_profile[32] = "default";
 static char g_name[16] = "partner";
@@ -154,7 +155,7 @@ static void net_init(void) {
     }
     g_is_host = !strcmp(mode, "host") || !strcmp(mode, "steam-host") || (!mode[0] && is_p1);
     ws_set_host(g_is_host);
-    if (g_alien_full) alien_set_host(g_is_host);
+    if (g_npc_on) alien_set_host(g_is_host);
     logf_("role: %s", g_is_host ? "host (owns the alien director)" : "joiner");
     if (!strncmp(mode, "steam-", 6)) {
         g_steam = 1;
@@ -215,6 +216,10 @@ static uint32_t g_wseen[64], g_wpeer_session;
 #define LEVEL_READY_MS 8000
 static volatile LONG g_lvl_ready;
 static WorldEvt g_whold[256]; static int g_whold_n;   /* g_cs */
+static int can_save_cb(void) {   /* worldsync: copy the partner's save only while we're alive in a running level */
+    EnterCriticalSection(&g_cs); int alive = g_life.state == LIFE_ALIVE; LeaveCriticalSection(&g_cs);
+    return alive && g_lvl_ready;
+}
 static void world_flush(void) {
     WorldEvt evs[256]; int n;
     EnterCriticalSection(&g_cs); n = g_whold_n; memcpy(evs, g_whold, (size_t)n * sizeof *evs); g_whold_n = 0; LeaveCriticalSection(&g_cs);
@@ -438,7 +443,7 @@ static void cut_teleport_tick(void) {
     ticket = engine_teleport(at);
     if (!ticket) logf_("%s: can't move the player on this build", kind ? "regroup" : "cutscene");
 }
-static void game_tick_cb(void) { follow_write(); menu_tick(); cut_teleport_tick(); if (g_alien_full) alien_entity_tick(); }
+static void game_tick_cb(void) { follow_write(); menu_tick(); cut_teleport_tick(); if (g_npc_on) alien_entity_tick(); }
 static void on_cutscene(void) { if (g_cut_on) InterlockedExchange(&g_cut_local, 1); }   /* game thread */
 static DWORD WINAPI follow_thread(LPVOID p) {
     (void)p;
@@ -705,13 +710,13 @@ static void net_send(const Cam *c) {
 
 static void net_recv(void) {
     for (;;) {
-        union { PresencePkt p; WorldPkt w; LifePkt l; AlienPkt a; SkinPkt k; CutPkt c; BuildPkt b; AlienExPkt x; CarryPkt y; uint8_t raw[128]; } u;
+        union { PresencePkt p; WorldPkt w; LifePkt l; AlienPkt a; SkinPkt k; CutPkt c; BuildPkt b; AlienExPkt x; CarryPkt y; NpcPkt n; uint8_t raw[128]; } u;
         struct sockaddr_in from; int fl = sizeof from, n;
         if (g_steam) n = steamnet_recv(&u, sizeof u);
         else n = recvfrom(g_sock, (char *)&u, sizeof u, 0, (struct sockaddr *)&from, &fl);
         if (n <= 0) return;
         int kind = proto_check_world(&u.w, n) ? 2 : proto_check_life(&u.l, n) ? 3 : proto_check_alien(&u.a, n) ? 4 :
-                   proto_check_skin(&u.k, n) ? 5 : proto_check_cut(&u.c, n) ? 6 : proto_check_build(&u.b, n) ? 8 : proto_check_alienx(&u.x, n) ? 9 : proto_check_carry(&u.y, n) ? 10 : proto_check(&u.p, n) ? 1 : 0;
+                   proto_check_skin(&u.k, n) ? 5 : proto_check_cut(&u.c, n) ? 6 : proto_check_build(&u.b, n) ? 8 : proto_check_alienx(&u.x, n) ? 9 : proto_check_carry(&u.y, n) ? 10 : proto_check_npc(&u.n, n) ? 11 : proto_check(&u.p, n) ? 1 : 0;
         if (!kind) continue;
         if (!g_steam && g_learn_peer && (!g_peer_fixed || from.sin_addr.s_addr != g_peer_addr.sin_addr.s_addr || from.sin_port != g_peer_addr.sin_port)) {
             g_peer_addr = from; g_peer_fixed = 1;   /* host: talk back to the joiner (latest address wins, handles NAT rebinding) */
@@ -724,6 +729,12 @@ static void net_recv(void) {
         if (kind == 5) { if (g_skins) skin_set_partner(u.k.skin); continue; }
         if (kind == 6) { on_cut(&u.c); continue; }
         if (kind == 10) { on_carry(&u.y); continue; }
+        if (kind == 11) {
+            static uint32_t seen[16]; static int si; int dup = 0;
+            for (int i = 0; i < 16; i++) dup |= seen[i] == u.n.id;
+            if (!dup) { seen[si++ & 15] = u.n.id; if (g_npc_on) npc_died_there(u.n.handle); }
+            continue;
+        }
         if (kind == 9) { if (g_alien_full && !g_is_host) alien_from_host(&u.x); continue; }
         if (kind == 8) {
             LONG bad = proto_build_diff(g_mod_hash, g_game_build, &u.b);
@@ -1020,6 +1031,16 @@ static DWORD WINAPI net_thread(LPVOID p) {
                 static int was_in;
                 if (!in_lvl) ws_settle(15000);   /* menus and loading: the level's start-up scripts run before the camera exists */
                 else if (!was_in) { logf_("worldsync: level started, not sending for 15 s"); g_level_t0 = now | 1; }
+                {   /* NPC deaths (alien.c): 5 times a second, in a running level */
+                    static DWORD npc_t;
+                    if (g_npc_on && g_lvl_ready && now - npc_t >= 200) {
+                        npc_t = now; uint32_t dead[8][2]; int nd = npc_poll(dead, 8);
+                        for (int i = 0; i < nd; i++) {
+                            NpcPkt np; proto_fill_npc(&np, (uint32_t)now ^ (g_pid << 16) ^ ((uint32_t)i << 8) ^ dead[i][0], dead[i]);
+                            for (int r = 0; r < 3; r++) net_raw(&np, sizeof np);
+                        }
+                    }
+                }
                 {   /* partner events wait for our level (on_world) */
                     LONG ready = in_lvl && g_level_t0 && now - g_level_t0 > LEVEL_READY_MS;
                     if (ready != g_lvl_ready) { InterlockedExchange(&g_lvl_ready, ready); if (ready) world_flush(); }
@@ -1281,6 +1302,7 @@ static void init(HMODULE self) {
         logf_("build: mod %08x, game %08x", g_mod_hash, g_game_build);
     }
     ws_set_cutscene_cb(on_cutscene);
+    ws_set_can_save_cb(can_save_cb);
     probe_set_tick_cb(game_tick_cb);
     probe_set_swallow(swallow_cb);
     hook_gameover_ui();
@@ -1296,7 +1318,8 @@ static void init(HMODULE self) {
         }
         g_skins = GetEnvironmentVariableA("AIC_SKINS", sb, sizeof sb) && sb[0] == '1';
         g_share_alien = GetEnvironmentVariableA("AIC_SHARED_ALIEN", sb, sizeof sb) && sb[0] == '1';
-        if (g_share_alien) g_alien_full = alien_install(logf_, g_is_host);
+        g_npc_on = alien_install(logf_, g_is_host, g_share_alien);   /* NPC deaths always; the shared alien when asked */
+        g_alien_full = g_npc_on && g_share_alien;
         if ((g_skins || (g_share_alien && !g_alien_full)) && !skin_install(logf_, g_skins)) { g_skins = 0; if (!g_alien_full) g_share_alien = 0; }
         if (g_share_alien && !g_alien_full) skin_share_alien(1, g_alien_tag);   /* older way: only the position */
         if (g_skins) alien_body_hook = skin_body;

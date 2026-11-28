@@ -44,6 +44,7 @@ flowchart LR
 | Where your alien is | 30 times a second | tracker, bio-monitor, shared alien |
 | The host's alien in full: facing, speed, in the vents, its setup, what it has learned, your body's deaths | 30 times a second (shared alien only) | the joiner's alien copies it |
 | "A script just moved me from here to there" | when it happens, sent 3 times | lift rides together |
+| "A human or android died here" (its script handle) | when it happens, sent 3 times | it dies in their game too |
 | Which character you want to be seen as | every 2 seconds | skins |
 
 Every message carries a version and a checksum; anything else is dropped. It's all small: well under 10 KB a
@@ -226,6 +227,12 @@ Because each of you runs your own campaign, you need to start from the same save
 it compares a fingerprint of both save folders. If they differ, the joiner can copy the host's save across the
 network with one button. Their own save is moved to `coop_saves\backup\` first.
 
+After that, saves stay together by themselves. Every way the game saves goes through one kind of script entity,
+`Checkpoint`: the save terminals, the save just before a level exit, and the checkpoints in mission scripts. When
+yours triggers, your partner's game triggers the same one and saves too, so a death (or quitting for the night)
+takes you both back to the same point. A save is only copied while the partner is alive and their level has been
+running a few seconds, and at most one every 10 seconds, so two games can't keep setting each other off.
+
 ## The lobby
 
 ```mermaid
@@ -272,11 +279,15 @@ bones). Then every file the level's scripts point at is checked to point at the 
 
 - Things that can happen again and again (using a terminal twice, music and light zones) aren't shared; only
   saved state and once-only steps are. Start from the same save.
+- Humans and androids think on their own in each game. Their deaths are shared: each game watches its NPCs by
+  their script handle (the same in both games, since the same level scripts spawn them), and when one dies the
+  other game kills its copy with the game's own kill. Your body in the host's game only counts as your death when
+  the host's alien is on it, so an android shooting your body there doesn't kill you twice.
 - Lift rides: when a script moves you in one go (a lift between floors), your partner's game is told where from
   and where to, and if they were standing within 3 m of where you left, they're moved by the same amount. Nothing
   about lifts is known to the mod, so it works for any scripted move. Each game's lift doors and cab still run on
   their own.
 - Your partner's body walks by being moved, not by playing walking animations.
 - The shared alien's attacks and kills only play in the host's game.
-- The newest parts (the shared alien, carry-along, the new `-Skins` levels, Steam lobbies, cutscene teleport,
-  lock and level-change sync) haven't been run in the game yet. [testing.md](testing.md) lists what has.
+- Shared saves, NPC deaths, level changes, cutscene pulls, lift rides together and Steam lobbies with two
+  accounts haven't been run in the game yet. [testing.md](testing.md) lists what has.

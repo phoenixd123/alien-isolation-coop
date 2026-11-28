@@ -106,13 +106,25 @@ if (-not $NoSaveImport -and -not (Test-Path $saves)) {
 }
 Restore-Levels $GameDir
 $skinprep = Join-Path $here "skinprep\skinprep.exe"
-function Have-Net8 { try { return [bool]((& dotnet --list-runtimes 2>$null) -match "^Microsoft\.NETCore\.App 8\.") } catch { return $false } }
+# A dotnet.exe that has the .NET 8 runtime: the one on PATH, DOTNET_ROOT's, or the machine-wide one. skinprep runs
+# through it ("dotnet skinprep.dll"), so it uses that runtime whichever folder it is in.
+function Find-Net8 {
+    $cands = @()
+    $c = Get-Command dotnet -ErrorAction SilentlyContinue; if ($c) { $cands += $c.Source }
+    if ($env:DOTNET_ROOT) { $cands += (Join-Path $env:DOTNET_ROOT "dotnet.exe") }
+    $cands += (Join-Path $env:ProgramFiles "dotnet\dotnet.exe")
+    foreach ($d in $cands | Select-Object -Unique) {
+        if (-not (Test-Path $d)) { continue }
+        try { if ((& $d --list-runtimes 2>$null) -match "^Microsoft\.NETCore\.App 8\.") { return $d } } catch {}
+    }
+    return $null
+}
 if ($Skins) {
     if (-not (Test-Path $skinprep)) { "skins: skinprep isn't in this package, skipped" }
-    elseif (-not (Have-Net8)) { "skins: needs the .NET 8 runtime (https://dotnet.microsoft.com/download/dotnet/8.0), skipped. Run the installer again with -Skins after installing it." }
+    elseif (-not ($net8 = Find-Net8)) { "skins: needs the .NET 8 runtime (https://dotnet.microsoft.com/download/dotnet/8.0), skipped. Run the installer again with -Skins after installing it." }
     else {
         "skins: copying character models into every level (a few minutes, originals backed up to coop_backup\skins)"
-        & $skinprep $GameDir
+        & $net8 (Join-Path $here "skinprep\skinprep.dll") $GameDir
         if ($LASTEXITCODE -eq 3) { "skins: some levels failed and were left unchanged; the others are done" }
         elseif ($LASTEXITCODE) { "skins: skinprep stopped (code $LASTEXITCODE); your level files are unchanged or restored per level" }
     }

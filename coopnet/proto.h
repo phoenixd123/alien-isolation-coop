@@ -258,3 +258,25 @@ static inline int proto_check_carry(const CarryPkt *k, int len) {
         if (!(k->from[i] == k->from[i]) || !(k->to[i] == k->to[i]) || fabsf(k->from[i]) > 5000.f || fabsf(k->to[i]) > 5000.f) return 0;
     return 1;
 }
+
+/* kind 11: an NPC (a human or an android) died in the sender's game; the receiver kills its own copy. The same level
+   scripts make the same NPCs in both games, with the same script handle. Sent three times; id drops repeats. */
+#pragma pack(push, 1)
+typedef struct {
+    uint32_t magic;
+    uint8_t  version, kind, pad[2];
+    uint32_t id;
+    uint32_t handle[2];
+    uint32_t check;
+} NpcPkt;
+#pragma pack(pop)
+_Static_assert(sizeof(NpcPkt) == 24, "NpcPkt must be 24 bytes");
+static inline void proto_fill_npc(NpcPkt *k, uint32_t id, const uint32_t h[2]) {
+    memset(k, 0, sizeof *k);
+    k->magic = AIC_MAGIC; k->version = AIC_VERSION; k->kind = 11; k->id = id; k->handle[0] = h[0]; k->handle[1] = h[1];
+    k->check = proto_sum(k, offsetof(NpcPkt, check));
+}
+static inline int proto_check_npc(const NpcPkt *k, int len) {
+    if (len != (int)sizeof *k || k->magic != AIC_MAGIC || k->version != AIC_VERSION || k->kind != 11 || !k->handle[0]) return 0;
+    return k->check == proto_sum(k, offsetof(NpcPkt, check));
+}

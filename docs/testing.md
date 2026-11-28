@@ -80,6 +80,20 @@ same IDs the mod uses, so the rule can fire there. 2026-11-06:
 The two LV426 levels have no `Door_Package` or `Door_Mechanism` doors (the derelict uses its own), so door and lock
 sync doesn't reach them. The Survivor map has no story mission composites, as expected.
 
+## Offline, 2026-11-27 (v0.5.0)
+
+- Per-mission audit (`tools/syncmap/audit.py` over every level's scripts): all 21 story missions found in the
+  level files (M01 to M34; the numbers skip) have every composite in the story list, so every one-time story step
+  is shared (850 in all); every saved story switch that scripts set is shared (the two that aren't are never set);
+  all 20 levels have their level exit; every gating tool, weapon pickup and blueprint goes through a shared
+  one-time step. Gaps found: humans and androids weren't shared at all (now their deaths are), saves weren't
+  shared (now they are), and LV426's derelict doors aren't the standard doors (its mission steps are shared).
+- Installer: run on the test copy with character bodies. Found and fixed: the .NET 8 check asked the `dotnet` on
+  PATH, but `skinprep.exe` looks in Program Files, so on a PC with .NET 8 only elsewhere it failed. The installer
+  now finds a `dotnet` that has 8.x and runs skinprep through it.
+- Offline suite: sync_test 93/93 (NPC death packet added), lobby 62/62, all others as before.
+- Not run in game yet: shared saves, NPC deaths.
+
 ## In game, 2026-11-09 (v0.4.0)
 
 Two copies on one PC (Steam build 4940658), bot-driven, host p1 and joiner p2 over UDP on localhost.

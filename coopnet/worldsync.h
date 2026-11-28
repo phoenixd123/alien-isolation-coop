@@ -10,5 +10,6 @@ void ws_on_call(const uint32_t *msg, const uint32_t *target);   /* from the call
 int ws_pop(WorldEvt *ev);                                        /* next local change to send */
 void ws_apply(const WorldEvt *ev);                               /* a change from the partner */
 void ws_set_cutscene_cb(void (*cb)(void));
+void ws_set_can_save_cb(int (*cb)(void));   /* the partner's save is only copied when this says yes (alive, in a level) */
 void ws_pause(int paused);   /* builds differ: neither send nor accept world events */
 void ws_settle(uint32_t ms); /* a level just started: don't send for a while (its start-up scripts run on both sides) */   /* called (game thread) when a cutscene starts in our game */

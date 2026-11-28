@@ -74,7 +74,7 @@ typedef void(__attribute__((thiscall)) *counts_fn)(void *);
 
 static void (*g_log)(const char *, ...);
 static uintptr_t g_base;
-static int g_on, g_host;
+static int g_on, g_host, g_share;   /* g_share: the shared alien (else only NPC deaths) */
 static behaviour_fn g_behaviour_orig;
 static tree_fn g_tree_orig;
 static create_fn g_create; static order_fn g_queue; static withdraw_fn g_withdraw; static setup_fn g_set_setup;
@@ -83,7 +83,7 @@ static make_fn g_make; static post_fn g_post; static kill_fn g_kill; static repo
 static CRITICAL_SECTION g_cs;
 /* host: the alien as read on the AI thread (for the net thread to send) */
 static AlienExPkt g_mine; static volatile DWORD g_mine_t;
-static uint32_t g_kills; static int g_body_alive;
+static uint32_t g_kills;
 /* host: the partner, for the noise */
 static float g_partner[3]; static DWORD g_partner_t; static float g_partner_mps; static DWORD g_noise_t;
 /* joiner: what the host sent */
@@ -208,14 +208,8 @@ static void host_frame(uint32_t c) {
     if (learn && rd(learn, &k.learn_req, 4) && rd(learn + 4, &k.learn_have, 4) && rd(learn + 8, k.counters, 16) && rd(learn + 0x18, &k.mission, 4))
         k.flags |= ALX_LEARN;
 
-    /* the partner's body in our game dying = the partner dies (they are the ones it got) */
     uint32_t body = alien_body_hook ? alien_body_hook() : 0;
-    if (body) {
-        int alive = health(body) > 0;
-        if (g_body_alive && !alive) { g_kills++; if (g_log) g_log("alien: the partner's body died in our game, telling them (%u)", g_kills); }
-        g_body_alive = alive;
-    } else g_body_alive = 0;
-    k.kills = g_kills;
+    k.kills = g_kills;   /* counted by npc_poll */
 
     EnterCriticalSection(&g_cs);
     g_mine = k; g_mine_t = GetTickCount();
@@ -330,6 +324,86 @@ static void __attribute__((thiscall)) tree_hook(void *self, int full) {
     g_tree_orig(self, full);
 }
 
+/* ---- NPC deaths, both ways: humans and androids die in both games ----
+   The same level scripts spawn the same NPCs in both games, with the same script handle (two ids at +0x54). Each game
+   watches its NPCs (net thread, npc_poll); one dying is sent, and the partner's game kills its own copy with the game's
+   force kill, on the AI thread (npc_kill_tick, from the behaviour update of any character). Not the alien (alien.c's
+   own sync), the players or the partner's body. The partner's body dying with the alien on it counts as the
+   partner's death (kills, in the alien packet). */
+#define NPC_MAX 160
+static uint32_t find_alien(void);
+typedef struct { uint32_t h[2]; uint8_t alive; DWORD seen; } NpcSeen;
+static NpcSeen g_npcs[NPC_MAX]; static int g_nnpc;            /* net thread */
+static struct { uint32_t h[2]; DWORD until; } g_kq[16]; static int g_kqn;   /* g_cs */
+static int g_body_was_alive;
+
+int npc_poll(uint32_t (*dead)[2], int max) {
+    if (!g_on) return 0;
+    uint32_t g = globals(), mgr = g ? u32(g + 0x08) : 0, list = mgr ? u32(mgr + 0xD0) : 0, n = mgr ? u32(mgr + 0xD4) : 0;
+    if (!list || n > 256) return 0;
+    uint32_t body = alien_body_hook ? alien_body_hook() : 0;
+    DWORD now = GetTickCount(); int out = 0;
+    if (body) {   /* the partner's body: their death if our alien got it */
+        int alive = health(body) > 0;
+        if (g_body_was_alive && !alive) {
+            uint32_t a = find_alien(); float ap[3], bp[3]; int near_ = 0;
+            if (!a) {   /* find_alien skips a dead one; any alien at all */
+                for (uint32_t i = 0; i < n && i < 64 && !a; i++) { uint32_t x = u32(list + i * 4); if (x && char_class(x) == CLASS_ALIEN) a = x; }
+            }
+            if (a && rd(a + 0x70, ap, 12) && rd(body + 0x70, bp, 12)) {
+                float dx = ap[0] - bp[0], dy = ap[1] - bp[1], dz = ap[2] - bp[2];
+                near_ = dx * dx + dy * dy + dz * dz < 4.0f * 4.0f;
+            }
+            if (near_ && g_host) { g_kills++; if (g_log) g_log("alien: our alien got the partner's body; telling them (%u)", g_kills); }
+            else if (g_log) g_log("npc: the partner's body died here, not to the alien; not their death");
+        }
+        g_body_was_alive = alive;
+    } else g_body_was_alive = 0;
+    for (uint32_t i = 0; i < n && i < 256; i++) {
+        uint32_t c = u32(list + i * 4), h[2];
+        if (!c || c == body) continue;
+        int k = char_class(c);
+        if (k <= CLASS_ALIEN) continue;   /* 0 player, 1 alien, -1 unknown */
+        if (!rd(c + 0x54, h, 8) || !h[0]) continue;
+        int alive = health(c) > 0, j;
+        for (j = 0; j < g_nnpc; j++) if (g_npcs[j].h[0] == h[0] && g_npcs[j].h[1] == h[1]) break;
+        if (j == g_nnpc) {
+            if (g_nnpc == NPC_MAX) continue;
+            g_npcs[g_nnpc].h[0] = h[0]; g_npcs[g_nnpc].h[1] = h[1]; g_npcs[g_nnpc].alive = (uint8_t)alive; g_nnpc++;
+        } else if (g_npcs[j].alive && !alive && out < max) {
+            dead[out][0] = h[0]; dead[out][1] = h[1]; out++;
+            if (g_log) g_log("npc: %08x:%08x died here, telling the partner", h[0], h[1]);
+        }
+        if (j < g_nnpc) { g_npcs[j].alive = (uint8_t)alive; g_npcs[j].seen = now; }
+    }
+    for (int j = 0; j < g_nnpc; j++) if (now - g_npcs[j].seen > 30000) g_npcs[j--] = g_npcs[--g_nnpc];   /* gone (level change, despawn) */
+    return out;
+}
+void npc_died_there(const uint32_t h[2]) {
+    if (!g_on) return;
+    EnterCriticalSection(&g_cs);
+    if (g_kqn < 16) { g_kq[g_kqn].h[0] = h[0]; g_kq[g_kqn].h[1] = h[1]; g_kq[g_kqn].until = GetTickCount() + 10000; g_kqn++; }
+    LeaveCriticalSection(&g_cs);
+    for (int j = 0; j < g_nnpc; j++) if (g_npcs[j].h[0] == h[0] && g_npcs[j].h[1] == h[1]) g_npcs[j].alive = 0;   /* don't echo it back */
+}
+static void npc_kill_tick(uint32_t c) {
+    if (!g_kqn || !c) return;
+    uint32_t h[2] = {0, 0};
+    if (!rd(c + 0x54, h, 8) || !h[0]) return;
+    DWORD now = GetTickCount(); int hit = 0;
+    EnterCriticalSection(&g_cs);
+    for (int i = 0; i < g_kqn; i++) {
+        if ((int32_t)(now - g_kq[i].until) > 0) { g_kq[i--] = g_kq[--g_kqn]; continue; }
+        if (g_kq[i].h[0] == h[0] && g_kq[i].h[1] == h[1]) { g_kq[i--] = g_kq[--g_kqn]; hit = 1; }
+    }
+    LeaveCriticalSection(&g_cs);
+    /* the game's kill outside our lock (the net thread takes it too) */
+    if (hit && health(c) > 0 && char_class(c) > CLASS_ALIEN) {
+        g_kill((void *)(uintptr_t)c, NULL);
+        if (g_log) g_log("npc: %08x:%08x died in the partner's game; killed here too", h[0], h[1]);
+    }
+}
+
 static void __attribute__((thiscall)) behaviour_hook(void *self, float elapsed, float time) {
     /* the joiner's death runs on this thread (as OpenCAGE's changes do), from whichever character updates first */
     if (!g_host && g_kill_due) {
@@ -338,7 +412,8 @@ static void __attribute__((thiscall)) behaviour_hook(void *self, float elapsed, 
         if (pl && health(pl) > 0) { g_kill((void *)(uintptr_t)pl, NULL); if (g_log) g_log("alien: the host's alien got us"); }
     }
     uint32_t c = u32((uintptr_t)self + 0x128);
-    int alien = c && char_class(c) == CLASS_ALIEN && health(c) > 0;
+    npc_kill_tick(c);
+    int alien = g_share && c && char_class(c) == CLASS_ALIEN && health(c) > 0;
     /* one puppet: a second alien (rare) thinks for itself while the first is still there */
     if (alien && !g_host && g_pup && (uint32_t)(uintptr_t)g_pup != c && u32((uintptr_t)g_pup + 0x50) == g_pup_id && health((uint32_t)(uintptr_t)g_pup) > 0)
         alien = 0;
@@ -412,9 +487,9 @@ static void *detour(uint8_t *fn, int n, void *hook) {
 
 uint32_t (*alien_body_hook)(void);
 
-int alien_install(void (*logf)(const char *, ...), int host) {
+int alien_install(void (*logf)(const char *, ...), int host, int share) {
     if (g_on) return 1;
-    g_log = logf; g_host = host;
+    g_log = logf; g_host = host; g_share = share;
     g_base = (uintptr_t)GetModuleHandleW(NULL);
     /* whole instructions with no relative addresses in them (the detours copy them) */
     static const uint8_t s_beh[9] = {0x56, 0x8B, 0xF1, 0x8B, 0x8E, 0x28, 0x01, 0x00, 0x00};
@@ -443,7 +518,7 @@ int alien_install(void (*logf)(const char *, ...), int host) {
     g_behaviour_orig = (behaviour_fn)detour((uint8_t *)(g_base + RVA_BEHAVIOUR), 9, (void *)behaviour_hook);
     if (!g_tree_orig || !g_behaviour_orig) { logf("alien: couldn't hook"); return 0; }
     g_on = 1;
-    logf("alien: shared alien on");
+    logf("alien: hooks on (shared alien %s, NPC deaths shared)", share ? "on" : "off");
     return 1;
 }
 

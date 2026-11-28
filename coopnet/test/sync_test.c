@@ -188,6 +188,10 @@ int main(void) {
         n4 += carry_watch(&k4, p0, p1, 1000, 33, -1, 20000, 1, f2, t2); n4 += carry_watch(&k4, p1, p1, 1600, 33, -1, 20000, 1, f2, t2);
         n4 += carry_watch(&k4, p1, p0, 4000, 33, -1, 20000, 1, f2, t2); n4 += carry_watch(&k4, p0, p0, 4600, 33, -1, 20000, 1, f2, t2);
         CHECK(n4 == 1, "a second ride within 8 s: not sent");
+        { uint32_t h[2] = {0xb360341cu, 0x4c41edafu}; NpcPkt np; proto_fill_npc(&np, 9, h);
+          CHECK(proto_check_npc(&np, sizeof np) && np.handle[1] == h[1], "NPC death packet round trip");
+          np.handle[0] = 1; CHECK(!proto_check_npc(&np, sizeof np), "NPC death packet checksum");
+          uint32_t z[2] = {0, 5}; proto_fill_npc(&np, 9, z); CHECK(!proto_check_npc(&np, sizeof np), "NPC death packet: no handle"); }
         CarryPkt ck; proto_fill_carry(&ck, 7, from, to);
         CHECK(proto_check_carry(&ck, sizeof ck), "carry packet round trip");
         ck.to[1] = 9; CHECK(!proto_check_carry(&ck, sizeof ck), "carry packet checksum");

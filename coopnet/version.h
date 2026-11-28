@@ -1,3 +1,3 @@
 /* Release version, shown in the lobby and the logs. */
 #pragma once
-#define AIC_RELEASE "0.4.0"
+#define AIC_RELEASE "0.5.0"

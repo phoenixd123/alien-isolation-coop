@@ -86,6 +86,9 @@
 #define C_BACKSTAGE      0x71602656u   /* Archetypes\Gameplay\BackstagePlayerDetection */
 #define OWNER_STORY      0xFFFFFFFFu   /* any composite in STORY[] */
 #define OWNER_ALIEN      0xFFFFFFFEu   /* STORY[] or BackstagePlayerDetection */
+#define OWNER_ANY        0xFFFFFFFDu   /* any composite */
+#define T_CHECKPOINT     0x3df6ad0fu   /* Checkpoint: saves the game (save terminals, level exits, mission checkpoints) */
+#define SAVE_GAP_MS      10000
 #define ECHO_MS          4000
 
 typedef struct { uint32_t method, eid, type; } Act;   /* eid 0: the captured entity itself */
@@ -107,31 +110,36 @@ static int is_alien_owner(uint32_t c) { return c == C_BACKSTAGE || is_story(c); 
 static int is_story_e(uint32_t c, uint32_t eid) { (void)eid; return is_story(c); }
 static int is_alien_owner_e(uint32_t c, uint32_t eid) { (void)eid; return is_alien_owner(c); }
 static int owner_match(uint32_t want, uint32_t c) {
-    return want == OWNER_STORY ? is_story(c) : want == OWNER_ALIEN ? is_alien_owner(c) : c == want;
+    return want == OWNER_ANY ? 1 : want == OWNER_STORY ? is_story(c) : want == OWNER_ALIEN ? is_alien_owner(c) : c == want;
 }
-typedef struct { const char *name; uint32_t owner; Act when; Act apply[3]; int host_only; int level; } Rule;
+typedef struct { const char *name; uint32_t owner; Act when; Act apply[3]; int host_only; int level; int save; } Rule;
 
 static const Rule RULES[] = {
     { "door", 0x56d0e3beu, { SG_SET_TRUE, 0x95de1d55u, T_LOGICSWITCH },
-      { { SG_REQUEST_OPEN, 0x11c160bdu, T_DOOR } }, 0, 0 },
+      { { SG_REQUEST_OPEN, 0x11c160bdu, T_DOOR } }, 0, 0, 0 },
     { "pickup", 0x65c68783u, { SG_TRIGGER, 0xd74757b0u, T_SETINTEGER },
-      { { SG_TRIGGER, 0xd74757b0u, T_SETINTEGER }, { SG_TRIGGER, 0xc29ee5fdu, T_INTEGEREQUALS } }, 0, 0 },
+      { { SG_TRIGGER, 0xd74757b0u, T_SETINTEGER }, { SG_TRIGGER, 0xc29ee5fdu, T_INTEGEREQUALS } }, 0, 0, 0 },
     { "story", OWNER_STORY, { SG_TRIGGER, 0, T_LOGICONCE },
-      { { SG_TRIGGER, 0, T_LOGICONCE } }, 0, 0 },
+      { { SG_TRIGGER, 0, T_LOGICONCE } }, 0, 0, 0 },
     { "keycard", 0xf9f99532u, { SG_TRIGGER, 0x9107fd88u, T_SETKEYCARD },
-      { { SG_TRIGGER, 0x9107fd88u, T_SETKEYCARD } }, 0, 0 },
+      { { SG_TRIGGER, 0x9107fd88u, T_SETKEYCARD } }, 0, 0, 0 },
     { "tool", 0x3c207e36u, { SG_TRIGGER, 0x85436974u, T_SETGATINGTOOL },
-      { { SG_TRIGGER, 0x85436974u, T_SETGATINGTOOL } }, 0, 0 },
+      { { SG_TRIGGER, 0x85436974u, T_SETGATINGTOOL } }, 0, 0, 0 },
     { "alien-withdraw", OWNER_ALIEN, { SG_TRIGGER, 0, T_WITHDRAWALIEN },
-      { { SG_TRIGGER, 0, T_WITHDRAWALIEN } }, 1, 0 },
+      { { SG_TRIGGER, 0, T_WITHDRAWALIEN } }, 1, 0, 0 },
     { "alien-config", OWNER_ALIEN, { SG_TRIGGER, 0, T_ALIENCONFIG },
-      { { SG_TRIGGER, 0, T_ALIENCONFIG } }, 1, 0 },
+      { { SG_TRIGGER, 0, T_ALIENCONFIG } }, 1, 0, 0 },
     { "alien-stage", OWNER_STORY, { SG_TRIGGER, 0, T_ALIENSTAGE },
-      { { SG_TRIGGER, 0, T_ALIENSTAGE } }, 1, 0 },
+      { { SG_TRIGGER, 0, T_ALIENSTAGE } }, 1, 0, 0 },
     { "unlock", C_DOOR_MECHANISM, { SG_SET_FALSE, 0x09de34aeu, T_LOGICSWITCH },
-      { { SG_SET_FALSE, 0x09de34aeu, T_LOGICSWITCH } }, 0, 0 },
+      { { SG_SET_FALSE, 0x09de34aeu, T_LOGICSWITCH } }, 0, 0, 0 },
     { "level", C_SWITCHLEVEL, { SG_TRIGGER, 0x92d9160au, T_SWITCHLEVEL },
-      { { SG_TRIGGER, 0x92d9160au, T_SWITCHLEVEL } }, 0, 1 },
+      { { SG_TRIGGER, 0x92d9160au, T_SWITCHLEVEL } }, 0, 1, 0 },
+    /* One save for both: your game saving (a save terminal, the save before a level exit, a mission checkpoint)
+       makes the partner's game save at the same checkpoint, so a death or a quit takes you both back to the same
+       point. Only while the receiver is alive and in a running level; at most one every SAVE_GAP_MS. */
+    { "save", OWNER_ANY, { SG_TRIGGER, 0, T_CHECKPOINT },
+      { { SG_TRIGGER, 0, T_CHECKPOINT } }, 0, 0, 1 },
 };
 #define NRULES (int)(sizeof RULES / sizeof RULES[0])
 
@@ -139,6 +147,10 @@ static void (*g_logf)(const char *, ...);
 static int g_on, g_host;
 static volatile LONG g_level_t;   /* tick of the last level change sent or applied (0: none) */
 static int level_cooling(void) { LONG t = g_level_t; return t && (DWORD)(GetTickCount() - (DWORD)t) < LEVEL_COOLDOWN_MS; }
+static volatile LONG g_save_t;    /* tick of the last save sent or applied */
+static int save_cooling(void) { LONG t = g_save_t; return t && (DWORD)(GetTickCount() - (DWORD)t) < SAVE_GAP_MS; }
+static int (*g_can_save_cb)(void);
+void ws_set_can_save_cb(int (*cb)(void)) { g_can_save_cb = cb; }
 void ws_set_host(int host) { g_host = host; }
 
 #define NOUT 256
@@ -272,6 +284,7 @@ void ws_on_call(const uint32_t *msg, const uint32_t *target) {
         if (ev.npath == 0 || !owner_match(R->owner, owner)) continue;   /* another rule may share the trigger */
         if (echo_recent(ent_key(ev.path, ev.npath, eid))) return;
         if (R->level) { if (level_cooling()) return; InterlockedExchange(&g_level_t, (LONG)(GetTickCount() | 1)); }
+        if (R->save) { if (save_cooling()) return; InterlockedExchange(&g_save_t, (LONG)(GetTickCount() | 1)); }
         for (int a = 0; a < 3 && R->apply[a].method; a++) {
             ev.method = R->apply[a].method; ev.eid = R->apply[a].eid ? R->apply[a].eid : eid; ev.type = R->apply[a].type;
             push(&ev);
@@ -302,13 +315,13 @@ int ws_pop(WorldEvt *ev) {
 void ws_apply(const WorldEvt *ev) {
     if (!g_on) return;
     if (g_paused) { g_logf("worldsync: ignored a partner event (builds differ)"); return; }
-    int ok = 0, level = 0, generic = 0; uint32_t owner = 0, when_eid = ev->eid;
+    int ok = 0, level = 0, generic = 0, save = 0; uint32_t owner = 0, when_eid = ev->eid;
     for (int r = 0; r < NRULES && !ok; r++) {
         if (RULES[r].host_only && g_host) continue;   /* the host's alien is the real one */
         for (int a = 0; a < 3 && RULES[r].apply[a].method; a++) {
             const Act *A = &RULES[r].apply[a];
             if (A->method == ev->method && (A->eid ? A->eid == ev->eid : ev->eid != 0) && A->type == ev->type) {
-                ok = 1; owner = RULES[r].owner; level = RULES[r].level;
+                ok = 1; owner = RULES[r].owner; level = RULES[r].level; save = RULES[r].save;
                 if (RULES[r].when.eid) when_eid = RULES[r].when.eid;   /* echo on what the partner's capture will see */
                 break;
             }
@@ -320,6 +333,12 @@ void ws_apply(const WorldEvt *ev) {
         if (level_cooling()) { g_logf("worldsync: level change ignored (one just happened)"); return; }
         InterlockedExchange(&g_level_t, (LONG)(GetTickCount() | 1));
         g_logf("worldsync: partner is changing level, following");
+    }
+    if (save) {
+        if (save_cooling()) { g_logf("worldsync: partner saved, we saved a moment ago already"); return; }
+        if (g_can_save_cb && !g_can_save_cb()) { g_logf("worldsync: partner saved; not saving here (we're down or not in a level)"); return; }
+        InterlockedExchange(&g_save_t, (LONG)(GetTickCount() | 1));
+        g_logf("worldsync: partner saved, saving here too");
     }
     ReplayKey k; memset(&k, 0, sizeof k);
     k.method = ev->method; k.eid = ev->eid; k.type = ev->type; k.npath = ev->npath;

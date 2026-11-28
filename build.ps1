@@ -66,7 +66,7 @@ if ($rc) { throw "steamnet_test failed" }
 $pkg = Join-Path $out "alien-isolation-coop"
 if (Test-Path $pkg) { Remove-Item -Recurse -Force $pkg }
 New-Item -ItemType Directory -Force $pkg | Out-Null
-Copy-Item "$out\steam_api.dll", "$out\coopnet.dll", "$out\lobby.exe", "$root\dist\install.ps1", "$root\dist\play-coop.bat", "$root\README.md", "$root\LICENSE" $pkg
+Copy-Item "$out\steam_api.dll", "$out\coopnet.dll", "$out\lobby.exe", "$root\dist\install.ps1", "$root\dist\play-coop.bat", "$root\dist\install.bat", "$root\dist\uninstall.bat", "$root\README.md", "$root\LICENSE" $pkg
 Copy-Item -Recurse "$root\dist\couchlink" (Join-Path $pkg "couchlink")
 Copy-Item -Recurse "$root\third_party" (Join-Path $pkg "third_party")
 # skinprep (the installer's -Skins step); needs the .NET 8 runtime on the player's PC. -NoSkinprep leaves it out.
